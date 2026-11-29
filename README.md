@@ -23,3 +23,7 @@ trebuie să aibă încă arhiva **steam-catalog**, disponibilă 14 zile. Un job
 întrerupt abrupt înainte de încărcarea arhivei poate pierde progresul acelei rulări.
 
 Repository-urile private consumă minute GitHub Actions din cota contului.
+
+## Jocuri cu AI declarat pentru marketing
+
+Colectorul separat **Steam marketing AI** folosește snapshotul furnizat, filtrează declarațiile și adaugă urmăritori Steam, genuri și website/Instagram/TikTok/X/Discord/Bluesky. Vezi [MARKETING.md](MARKETING.md) pentru selecție, limite și reluare. Rezultatul Excel se descarcă din artifactul **steam-marketing** al rulării. Nu necesită o cheie Steam.
