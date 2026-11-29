@@ -196,7 +196,7 @@ def repair_followers(row, client):
     return out
 
 
-def collect_one(row, client, country):
+def collect_one(row, client, country, include_followers=True):
     appid = int(row["appid"])
     out = dict(row, collected_at_utc=now(), country=country, steam_followers=None)
     out.update(metadata_status="error", store_status="error", followers_status="error")
@@ -237,7 +237,10 @@ def collect_one(row, client, country):
         # Presence in checked sources, not verified ownership or nonexistence.
         out[platform + "_found"] = True if urls else False if out["store_status"] == out["metadata_status"] == "ok" else None
     out["link_scope"] = "Steam store page and appdetails only; account ownership/scope unverified"
-    out = repair_followers(out, client)
+    if include_followers:
+        out = repair_followers(out, client)
+    else:
+        out["followers_status"] = "not_requested"
     out["collection_finished_at_utc"] = now()
     return out
 
@@ -273,7 +276,7 @@ def refresh_review_counts(rows, client, country, db):
             print(f"Review batch {start // 100 + 1}: unavailable; original counts remain separate", flush=True)
 
 
-def export_results(seed, db, output, digest):
+def export_results(seed, db, output, digest, include_followers=True):
     output.mkdir(parents=True, exist_ok=True)
     enriched = {appid: json.loads(payload) for appid, payload in db.execute("SELECT appid,payload FROM results")}
     reviews = {appid: json.loads(payload) for appid, payload in db.execute("SELECT appid,payload FROM reviews")}
@@ -285,6 +288,8 @@ def export_results(seed, db, output, digest):
         row = dict(original)
         row.update(enriched.get(appid, {"metadata_status": "pending", "store_status": "pending", "followers_status": "pending"}))
         row.update(reviews.get(appid, {"current_total_reviews": None, "current_reviews_status": "missing"}))
+        if not include_followers:
+            row = {k: v for k, v in row.items() if "followers" not in k}
         rows.append(row)
     shared = defaultdict(set)
     for r in rows:
@@ -307,6 +312,10 @@ def export_results(seed, db, output, digest):
                 "scope": "Only positive rule-screened candidates. Labels require human validation. Missing is not zero.",
                 "links_scope": "Only published Steam links; no external websites crawled; account ownership unverified.",
                 "review_count_definition": "summary_filtered; original and current snapshots are separate"}
+    manifest["followers_requested"] = include_followers
+    if not include_followers:
+        manifest.pop("followers_ok", None)
+        manifest.pop("followers_error_counts", None)
     (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     # Preserve the existing project's openpyxl export convention for unattended Actions.
     from openpyxl import Workbook
@@ -318,15 +327,17 @@ def export_results(seed, db, output, digest):
     summary.append(["Câmp", "Explicație"])
     for pair in [
         ("Selecție", "Doar included este îmbogățit; reguli conservative, nu adnotare umană. Verifică Selecție."),
-        ("Surse", "Steam store/appdetails, recenzii summary_filtered și membri grupului Steam pentru followers."),
+        ("Surse", "Steam store/appdetails și recenzii summary_filtered; urmăritorii sunt opționali."),
         ("Linkuri", "found=false înseamnă negăsit în sursele Steam verificate. Nu înseamnă inexistență."),
         ("Conturi comune", "shared_link_warning marchează aceeași adresă la mai multe jocuri. Verifică joc/studio/publisher."),
         ("Valori lipsă", "Celule goale, cu stare pending/error/missing; nu sunt transformate în zero."),
         ("Recenzii", "original_total_reviews este snapshotul sursă. current_total_reviews este o colectare nouă separată."),
         ("Followers", "steam_followers folosește memberList/memberCount. Se păstrează și groupDetails/memberCount; cache-urile pot diferi."),
         ("Moment", "Datele și țara sunt păstrate per joc/sursă. Nicio numărătoare de urmăritori sociali externi."),
-        ("Progres", f"Selectate {len(rows)}; procesate {len(enriched)}; urmăritori disponibili {manifest['followers_ok']}."),
+        ("Progres", f"Selectate {len(rows)}; procesate {len(enriched)}; urmăritori disponibili {manifest.get('followers_ok', 'necolectați')}."),
     ]:
+        if pair[0] == "Followers" and not include_followers:
+            continue
         summary.append(pair)
     first = ["appid", "name", "release_date", "ai_disclosure", "selection_status", "selection_reason", "selection_evidence",
              "genres", "steam_followers", "steam_followers_details_count", "steam_followers_count_disagreement",
@@ -337,6 +348,8 @@ def export_results(seed, db, output, digest):
              "reviews_collected_at_utc", "metadata_status", "store_status", "followers_status", "collected_at_utc",
              "followers_collected_at_utc", "followers_checked_at_utc", "collection_finished_at_utc", "country", "store_url", "followers_source_url",
              "metadata_source_url", "social_links_source_url", "metadata_error", "store_error", "followers_error"]
+    if not include_followers:
+        first = [k for k in first if "followers" not in k]
     def add_sheet(name, records, fields):
         sheet = book.create_sheet(name)
         sheet.append(fields)
@@ -383,6 +396,7 @@ def main():
     p.add_argument("--workers", type=int, default=4, choices=range(1, 9))
     p.add_argument("--max-seconds", type=int, default=12000)
     p.add_argument("--retry-errors", action="store_true")
+    p.add_argument("--skip-followers", action="store_true", help="Collect without follower requests")
     p.add_argument("--repair-followers", action="store_true", help="After new games, retry only failed follower sources")
     p.add_argument("--followers-only", action="store_true", help="Retry failed followers without collecting new games")
     p.add_argument("--community-delay", type=float, default=4.0, help="Minimum seconds between community requests")
@@ -390,6 +404,8 @@ def main():
     args = p.parse_args()
     if args.limit < 0 or args.max_seconds < 0 or args.community_delay < 1.1:
         p.error("limit and max-seconds must be nonnegative")
+    if args.skip_followers and (args.followers_only or args.repair_followers):
+        p.error("--skip-followers cannot be combined with follower repair modes")
     seed, digest = read_seed(args.seed)
     # Detect edited seeds/rules before issuing any network requests.
     for r in seed["candidates"]:
@@ -408,8 +424,9 @@ def main():
     db.commit()
     selected = [r for r in seed["candidates"] if r["selection_status"] == "included"]
     done = {appid: json.loads(payload) for appid, payload in db.execute("SELECT appid,payload FROM results")}
+    required_statuses = ("metadata_status", "store_status") + (() if args.skip_followers else ("followers_status",))
     pending = [r for r in selected if int(r["appid"]) not in done or args.retry_errors and any(
-        done[int(r["appid"])].get(k) != "ok" for k in ("metadata_status", "store_status", "followers_status"))]
+        done[int(r["appid"])].get(k) != "ok" for k in required_statuses)]
     if args.limit:
         pending = pending[:args.limit]
     client, started = Client(args.community_delay), time.monotonic()
@@ -453,7 +470,7 @@ def main():
                                 submit()
                     print(f"{label}: saved {count}/{len(records)} in this run", flush=True)
             if not args.followers_only:
-                run_phase(pending, lambda r: collect_one(r, client, args.country), "new games")
+                run_phase(pending, lambda r: collect_one(r, client, args.country, include_followers=not args.skip_followers), "new games")
             if args.repair_followers or args.followers_only:
                 latest = {appid: json.loads(payload) for appid, payload in db.execute("SELECT appid,payload FROM results")}
                 repairs = [latest[int(r["appid"])] for r in selected if int(r["appid"]) in latest
@@ -463,7 +480,7 @@ def main():
                 print(f"Failed follower sources eligible for repair: {len(repairs)}", flush=True)
                 run_phase(repairs, lambda r: repair_followers(r, client), "followers repair")
     finally:
-        export_results(seed, db, args.output_dir, digest)
+        export_results(seed, db, args.output_dir, digest, include_followers=not args.skip_followers)
         db.close()
 
 

@@ -34,6 +34,24 @@ class ScreeningTests(unittest.TestCase):
 
 
 class ExtractionTests(unittest.TestCase):
+    def test_skip_followers_does_not_call_community(self):
+        class Available:
+            routes = []
+            def get(self, url, route, **kwargs):
+                self.routes.append(route)
+                if route == 'appdetails':
+                    return {'1': {'success': True, 'data': {'name': 'Test', 'genres': [{'id': '23', 'description': 'Indie'}]}}}, url
+                if route == 'store_html':
+                    return '<div class="apphub_AppName">Test</div>', url
+                raise AssertionError('Unexpected follower request')
+        client = Available()
+        result = collect_one({'appid': 1, 'name': 'Test'}, client, 'ro', include_followers=False)
+        self.assertEqual(client.routes, ['appdetails', 'store_html'])
+        self.assertEqual(result['metadata_status'], 'ok')
+        self.assertEqual(result['store_status'], 'ok')
+        self.assertEqual(result['genres'], 'Indie')
+        self.assertEqual(result['followers_status'], 'not_requested')
+
     def test_follower_repair_preserves_existing_metadata_and_clears_old_error(self):
         class Available:
             def get(self, *args, **kwargs):
