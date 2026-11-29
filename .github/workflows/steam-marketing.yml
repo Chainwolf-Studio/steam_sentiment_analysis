@@ -32,7 +32,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 220
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,12 +53,19 @@ jobs:
             echo 'ready=false' >> "$GITHUB_OUTPUT"
             echo 'Codul a fost testat. Colectarea nu pornește: lista de intrare nu este publicată în repository.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Găsește automat ultimul progres pentru aceeași listă
+        if: steps.seed.outputs.ready == 'true'
+        id: resume
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+        run: python resolve_marketing_resume.py
       - name: Recuperează progresul
-        if: steps.seed.outputs.ready == 'true' && github.event_name == 'workflow_dispatch' && inputs.resume_run_id != ''
+        if: steps.seed.outputs.ready == 'true' && steps.resume.outputs.run_id != ''
         uses: actions/download-artifact@v4
         with:
           name: steam-marketing
-          run-id: ${{ inputs.resume_run_id }}
+          run-id: ${{ steps.resume.outputs.run_id }}
           github-token: ${{ github.token }}
           path: output/marketing
       - name: Colectează numai jocurile selectate pentru marketing
@@ -68,7 +75,7 @@ jobs:
           RETRY_ERRORS: ${{ inputs.retry_errors || 'false' }}
         run: |
           [[ "$REQUESTED_LIMIT" =~ ^[0-9]+$ ]] || { echo "limit trebuie să fie un număr întreg"; exit 1; }
-          args=(--country ro --max-seconds 12000 --limit "$REQUESTED_LIMIT")
+          args=(--country ro --max-seconds 18600 --community-delay 4 --repair-followers --limit "$REQUESTED_LIMIT")
           if [ "$RETRY_ERRORS" = "true" ]; then args+=(--retry-errors); fi
           python -u steam_marketing.py "${args[@]}"
       - name: Salvează Excelul și progresul

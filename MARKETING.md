@@ -65,3 +65,17 @@ python steam_marketing.py --export-only
 Rularea respectă pauze separate pe endpoint, reîncearcă erorile tranzitorii și
 salvează rezultatele după fiecare joc. Nu poate garanta disponibilitatea permanentă
 a endpointurilor publice Steam, a căror structură se poate schimba.
+
+## Reluare automată și repararea urmăritorilor
+
+Workflow-ul caută automat cel mai recent artifact steam-marketing neexpirat
+cu aceeași listă de intrare. resume_run_id permite alegerea explicită a altei
+rulări. Progresul SQLite se restaurează înainte de colectare.
+
+Se procesează întâi jocurile încă necolectate, apoi se reîncearcă numai sursa
+urmăritorilor pentru înregistrările care au eșuat. Genurile și linkurile deja
+colectate nu sunt descărcate din nou în această reparare. Cererile către
+Steam Community sunt distanțate cu minimum 4 secunde; erorile păstrează codul
+HTTP când este disponibil. Limita internă este de 5 ore și 10 minute, cu
+timp separat pentru export și upload. O limită atinsă produce rezultate
+parțiale salvate, nu dovedește că toate câmpurile sunt complete.

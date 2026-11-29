@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from marketing_rules import classify
-from steam_marketing import extract_links, parse_followers, collect_one, Client
+from steam_marketing import extract_links, parse_followers, collect_one, Client, repair_followers
+from resolve_marketing_resume import choose_artifact
 
 
 class ScreeningTests(unittest.TestCase):
@@ -33,6 +34,31 @@ class ScreeningTests(unittest.TestCase):
 
 
 class ExtractionTests(unittest.TestCase):
+    def test_follower_repair_preserves_existing_metadata_and_clears_old_error(self):
+        class Available:
+            def get(self, *args, **kwargs):
+                return '<memberList><memberCount>12</memberCount></memberList>', 'unused'
+        before = dict(appid=1, genres='Indie', discord_urls='https://discord.gg/game',
+                      followers_status='error', followers_error='HTTP_429', collected_at_utc='original')
+        after = repair_followers(before, Available())
+        self.assertEqual(after['genres'], before['genres'])
+        self.assertEqual(after['discord_urls'], before['discord_urls'])
+        self.assertEqual(after['collected_at_utc'], 'original')
+        self.assertEqual(after['steam_followers'], 12)
+        self.assertNotIn('followers_error', after)
+        self.assertEqual(before['followers_status'], 'error')
+
+    def test_resume_uses_latest_nonexpired_matching_seed(self):
+        artifacts = [dict(name='steam-marketing', created_at='2026-11-29', expired=False,
+                          workflow_run=dict(id=3, head_branch='main', head_sha='different')),
+                     dict(name='steam-marketing', created_at='2026-11-28', expired=False,
+                          workflow_run=dict(id=2, head_branch='main', head_sha='matching')),
+                     dict(name='steam-marketing', created_at='2026-11-30', expired=True,
+                          workflow_run=dict(id=4, head_branch='main', head_sha='matching'))]
+        def tree_reader(sha):
+            return {'tree':[{'path':'data/steam_marketing_seed.json.gz.b64', 'sha':'expected' if sha=='matching' else 'other'}]}
+        self.assertEqual(choose_artifact(artifacts, 'expected', tree_reader), '2')
+
     def test_links_use_game_scope_unwrap_steam_and_ignore_footer(self):
         page = '''<div class="details_block"><a class="linkbar" href="https://steamcommunity.com/linkfilter/?u=https%3A%2F%2Fdiscord.gg%2Fgame">Discord</a>
         <a class="linkbar" href="https://bsky.app/profile/game.example">Bluesky</a></div>

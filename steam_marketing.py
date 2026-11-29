@@ -139,10 +139,12 @@ def parse_followers(xml):
 
 
 class Client:
-    def __init__(self):
+    def __init__(self, community_delay=4.0):
         self.lock, self.next_request = threading.Lock(), {}
+        self.community_delay = community_delay
 
     def get(self, url, *, route, delay, as_json=False):
+        last_error = "unknown"
         for attempt in range(3):
             with self.lock:
                 scheduled = max(time.monotonic(), self.next_request.get(route, 0))
@@ -159,6 +161,7 @@ class Client:
                     content = response.read(5_000_000).decode("utf-8", errors="replace")
                     return (json.loads(content) if as_json else content), response.geturl()
             except urllib.error.HTTPError as e:
+                last_error = f"HTTP_{e.code}"
                 if e.code not in (429, 500, 502, 503, 504):
                     raise RuntimeError(f"HTTP_{e.code}") from None
                 value = e.headers.get("Retry-After", "")
@@ -171,11 +174,26 @@ class Client:
                         pass
                 with self.lock:
                     self.next_request[route] = max(self.next_request.get(route, 0), time.monotonic() + retry)
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-                pass
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                last_error = type(e).__name__
             if attempt < 2:
                 time.sleep(min(retry, 90))
-        raise RuntimeError("request_failed_after_3_attempts")
+        raise RuntimeError(f"request_failed_after_3_attempts:{last_error}")
+
+
+def repair_followers(row, client):
+    """Retry only the failed source, preserving metadata and social-link snapshots."""
+    out = dict(row)
+    appid = int(row["appid"])
+    url = f"https://steamcommunity.com/games/{appid}/memberslistxml/?xml=1"
+    out.update(followers_source_url=url, followers_checked_at_utc=now())
+    try:
+        xml, _ = client.get(url, route="community_xml", delay=getattr(client, "community_delay", 4.0))
+        out.update(parse_followers(xml), followers_status="ok", followers_collected_at_utc=now())
+        out.pop("followers_error", None)
+    except (RuntimeError, ValueError, ET.ParseError) as e:
+        out.update(followers_status="error", followers_error=str(e))
+    return out
 
 
 def collect_one(row, client, country):
@@ -219,13 +237,7 @@ def collect_one(row, client, country):
         # Presence in checked sources, not verified ownership or nonexistence.
         out[platform + "_found"] = True if urls else False if out["store_status"] == out["metadata_status"] == "ok" else None
     out["link_scope"] = "Steam store page and appdetails only; account ownership/scope unverified"
-    followers_url = f"https://steamcommunity.com/games/{appid}/memberslistxml/?xml=1"
-    out["followers_source_url"] = followers_url
-    try:
-        xml, _ = client.get(followers_url, route="community_xml", delay=1.1)
-        out.update(parse_followers(xml), followers_status="ok", followers_collected_at_utc=now())
-    except (RuntimeError, ValueError, ET.ParseError) as e:
-        out["followers_error"] = str(e)
+    out = repair_followers(out, client)
     out["collection_finished_at_utc"] = now()
     return out
 
@@ -290,6 +302,8 @@ def export_results(seed, db, output, digest):
                 "selected": len(rows), "processed": len(enriched),
                 "metadata_ok": sum(r.get("metadata_status") == "ok" for r in rows),
                 "followers_ok": sum(r.get("followers_status") == "ok" for r in rows),
+                "pending": sum(int(r["appid"]) not in enriched for r in rows),
+                "followers_error_counts": dict(Counter(r.get("followers_error", "unknown") for r in rows if r.get("followers_status") == "error")),
                 "scope": "Only positive rule-screened candidates. Labels require human validation. Missing is not zero.",
                 "links_scope": "Only published Steam links; no external websites crawled; account ownership unverified.",
                 "review_count_definition": "summary_filtered; original and current snapshots are separate"}
@@ -321,7 +335,7 @@ def export_results(seed, db, output, digest):
              "developers", "publishers", "app_type", "early_access", "is_free", "price_currency", "price_initial_minor",
              "original_total_reviews", "original_collected_at_utc", "current_total_reviews", "current_reviews_status",
              "reviews_collected_at_utc", "metadata_status", "store_status", "followers_status", "collected_at_utc",
-             "followers_collected_at_utc", "collection_finished_at_utc", "country", "store_url", "followers_source_url",
+             "followers_collected_at_utc", "followers_checked_at_utc", "collection_finished_at_utc", "country", "store_url", "followers_source_url",
              "metadata_source_url", "social_links_source_url", "metadata_error", "store_error", "followers_error"]
     def add_sheet(name, records, fields):
         sheet = book.create_sheet(name)
@@ -369,9 +383,12 @@ def main():
     p.add_argument("--workers", type=int, default=4, choices=range(1, 9))
     p.add_argument("--max-seconds", type=int, default=12000)
     p.add_argument("--retry-errors", action="store_true")
+    p.add_argument("--repair-followers", action="store_true", help="After new games, retry only failed follower sources")
+    p.add_argument("--followers-only", action="store_true", help="Retry failed followers without collecting new games")
+    p.add_argument("--community-delay", type=float, default=4.0, help="Minimum seconds between community requests")
     p.add_argument("--export-only", action="store_true")
     args = p.parse_args()
-    if args.limit < 0 or args.max_seconds < 0:
+    if args.limit < 0 or args.max_seconds < 0 or args.community_delay < 1.1:
         p.error("limit and max-seconds must be nonnegative")
     seed, digest = read_seed(args.seed)
     # Detect edited seeds/rules before issuing any network requests.
@@ -395,38 +412,56 @@ def main():
         done[int(r["appid"])].get(k) != "ok" for k in ("metadata_status", "store_status", "followers_status"))]
     if args.limit:
         pending = pending[:args.limit]
-    client, started = Client(), time.monotonic()
+    client, started = Client(args.community_delay), time.monotonic()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: STOP.set())
     try:
         if not args.export_only:
             print(f"Selected {len(selected)}; pending this run {len(pending)}", flush=True)
-            refresh_review_counts(pending, client, args.country, db)
-            with ThreadPoolExecutor(max_workers=args.workers) as pool:
-                iterator = iter(pending)
-                active = {}
-                def submit():
-                    row = next(iterator, None)
-                    if row is not None:
-                        active[pool.submit(collect_one, row, client, args.country)] = row
-                for _ in range(args.workers):
-                    submit()
-                count = 0
-                while active:
-                    finished, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
-                    for future in finished:
-                        row = active.pop(future)
-                        try:
-                            result = future.result()
-                        except Exception as e:
-                            result = dict(row, metadata_status="error", store_status="error", followers_status="error", metadata_error=type(e).__name__)
-                        db.execute("INSERT OR REPLACE INTO results VALUES (?,?)", (int(row["appid"]), json.dumps(result, ensure_ascii=False)))
-                        db.commit()
-                        count += 1
-                        if count % 25 == 0 or count == len(pending):
-                            print(f"[{count}/{len(pending)}] saved; AppID {row['appid']}", flush=True)
-                        if not STOP.is_set() and time.monotonic() - started < args.max_seconds:
-                            submit()
+            if not args.followers_only:
+                refresh_review_counts(pending, client, args.country, db)
+
+            def run_phase(records, task, label):
+                with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                    iterator = iter(records)
+                    active = {}
+                    def submit():
+                        if STOP.is_set() or time.monotonic() - started >= args.max_seconds:
+                            return
+                        row = next(iterator, None)
+                        if row is not None:
+                            active[pool.submit(task, row)] = row
+                    for _ in range(args.workers):
+                        submit()
+                    count = 0
+                    while active:
+                        finished, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
+                        for future in finished:
+                            row = active.pop(future)
+                            try:
+                                result = future.result()
+                            except Exception as e:
+                                result = dict(row, followers_status="error", followers_error=type(e).__name__)
+                                if label == "new games":
+                                    result.update(metadata_status="error", store_status="error", metadata_error=type(e).__name__)
+                            db.execute("INSERT OR REPLACE INTO results VALUES (?,?)", (int(row["appid"]), json.dumps(result, ensure_ascii=False)))
+                            db.commit()
+                            count += 1
+                            if count % 25 == 0 or count == len(records):
+                                print(f"{label} [{count}/{len(records)}] saved; AppID {row['appid']}", flush=True)
+                            if not STOP.is_set() and time.monotonic() - started < args.max_seconds:
+                                submit()
+                    print(f"{label}: saved {count}/{len(records)} in this run", flush=True)
+            if not args.followers_only:
+                run_phase(pending, lambda r: collect_one(r, client, args.country), "new games")
+            if args.repair_followers or args.followers_only:
+                latest = {appid: json.loads(payload) for appid, payload in db.execute("SELECT appid,payload FROM results")}
+                repairs = [latest[int(r["appid"])] for r in selected if int(r["appid"]) in latest
+                           and latest[int(r["appid"])].get("followers_status") != "ok"]
+                if args.limit:
+                    repairs = repairs[:args.limit]
+                print(f"Failed follower sources eligible for repair: {len(repairs)}", flush=True)
+                run_phase(repairs, lambda r: repair_followers(r, client), "followers repair")
     finally:
         export_results(seed, db, args.output_dir, digest)
         db.close()
