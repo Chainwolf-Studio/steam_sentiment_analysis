@@ -1,0 +1,14 @@
+{
+  "filename": "steam ai disclosure.xlsx",
+  "sha256": "35a0dfa1ede3da580c95aa101dba99d816d13675c31063f469af9e9fba29ac2f",
+  "rows": 15407,
+  "collected_at_utc_min": "2026-11-09T21:11:53+00:00",
+  "collected_at_utc_max": "2026-11-09T21:30:59+00:00",
+  "selection_counts_all_rows": {
+    "not_candidate": 11643,
+    "included": 3428,
+    "review": 335,
+    "missing": 1
+  },
+  "rule_version": "2026-11-29.2"
+}
